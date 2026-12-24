@@ -94,7 +94,8 @@ class M:
     def bolts(s,g,r,z,n,size=1.6,h=1.2,phase=0):
         for i in range(n):
             t=TAU*i/n+phase; s.cyl(g,(r*math.cos(t),r*math.sin(t),z+h/2),size,h,6)
-    def save(s,fn):
+    def save(s,fn,bake=None):
+        """bake(group, positions, normals) -> rgb: written as 'v x y z r g b'"""
         V,VT,VN={}, {}, {}
         def idx(d,k): 
             if k not in d: d[k]=len(d)+1
@@ -109,13 +110,14 @@ class M:
             for i in range(len(P)):
                 for k in range(3): at[tuple(key[i,k])].append(i)
             cc=math.cos(math.radians(s.crease[g])); F.append("o "+g)
+            C=bake(g,P.reshape(-1,3)+np.array([0,0,LIFT if s.lift else 0]),np.repeat(N,3,0)).reshape(-1,3,3) if bake else None
             for i in range(len(P)):
                 L=[]
                 for k in range(3):
                     js=at[tuple(key[i,k])]; js=[j for j in js if N[j]@N[i]>=cc]
                     n=fn_[js].sum(0); n/=np.linalg.norm(n)
                     f=lambda a,d:" ".join(("%.*f"%(d,x+0.0)).rstrip("0").rstrip(".") or "0" for x in a).replace("-0 ","0 ")
-                    L.append("%d/%d/%d"%(idx(V,f(P[i,k],3)),idx(VT,f(U[i,k],4)),idx(VN,f(n,3))))
+                    L.append("%d/%d/%d"%(idx(V,f(P[i,k],3)+(" "+f(C[i,k],2) if bake else "")),idx(VT,f(U[i,k],4)),idx(VN,f(n,3))))
                 F.append("f "+" ".join(L)); nt+=1
         with open(os.path.join(OUT,fn),"w") as o:
             o.write("# Singularity-9 black hole reactor\n")
@@ -374,4 +376,5 @@ def screens():
     scr("desk",DC,np.column_stack([DN,DU,DV]),DW,DH,(0,608,1024,280))
     for i in range(8): scr(f"site{i+1}",(0,0,0),I3,21,22.3,(i*128,888,128,136))
     m.save("screens.obj")
-for f in(base,pylon,crown,rings,core,debris,console,controls,plant,screens): f()
+if __name__=="__main__":
+    for f in(base,pylon,crown,rings,core,debris,console,controls,plant,screens): f()

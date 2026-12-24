@@ -55,12 +55,16 @@ t=T(11); suck=np.clip(t/1.9,0,1); s=np.clip(t-2.1,0,None); on=t>2.1
 x=(sweep(900-840*suck**.6)+filt(nz(11),200,5000)*.7)*suck**2*(t<1.95)*.7
 x=x+on*(3*np.sin(TAU*(22*s+90*.16*(1-np.exp(-s/.16))))*np.exp(-s/1.7)+2.4*filt(nz(11),25,500)*np.exp(-s/1.5)+1.3*filt(nz(11),500,8000)*np.exp(-s/.3)+.8*filt(nz(11),25,140)*np.exp(-s/3))
 save("breach",np.tanh(verb(x,3,.35)*1.15),.98)
+t=T(1.1); x=filt(nz(1.1),300,4500)*(np.exp(-t/.12)+.5*np.exp(-((t-.45)/.2)**2))+.8*sweep(90+60*t)*np.exp(-((t-.45)/.25)**2)+1.6*np.sin(TAU*70*t)*np.exp(-np.clip(t-.8,0,None)/.05)*(t>.8)
+save("door",verb(x,.8,.25),.7)
+d=6; t=T(d); save("loop_turbine",np.tanh((sum(a*np.sin(TAU*cyc(f,d)*t) for f,a in((58,1),(116,.6),(174,.35),(406,.22),(812,.12),(1218,.05)))*(1+.1*np.sin(TAU*cyc(4,d)*t))+.5*loopn(d,200,2600,-.4))*.6),.7,fade=False)
 # ---- facility announcer
 V={"ignition":"Ignition sequence started. Collapsing matter seed.","online":"Singularity stable. Reactor online.","scram":"Emergency shutdown. Evaporating singularity.",
 "meltdown":"Warning! Containment failure imminent. Restore the field, or evacuate.","saved":"Containment restored. Meltdown averted.","breach":"Containment lost.",
 "coil":"Magnet coil fault. Manual repair required.","leak":"Coolant leak detected. Close the tank valve.","jam":"Matter injector jammed. Clear the silo.",
 "flare":"Caution. Accretion flare incoming.","wave":"Gravitational wave detected. Brace the field.","mass_low":"Singularity mass critically low.","mass_high":"Singularity mass exceeds safe limits.",
-"temp":"Core temperature critical.","field":"Containment field weakening.","level":"Grid contract upgraded. Well done, operator.","evaporated":"Singularity evaporated. Reactor offline.","fuel":"Matter reserves depleted.","ready":"Reactor systems ready."}
+"temp":"Core temperature critical.","field":"Containment field weakening.","level":"Grid contract upgraded. Well done, operator.","evaporated":"Singularity evaporated. Reactor offline.","fuel":"Matter reserves depleted.","trip":"Turbine trip. Reset the generator.","blackout":"Main breaker open. Facility on emergency power.","stall":"Cryo pump stalled. Restart the pump.","research":"Research complete. Excellent work.","ready":"Reactor systems ready."}
+for k in sys.argv[2:]: V={q:V[q] for q in sys.argv[2:]}
 if len(sys.argv)>1:
     from piper import PiperVoice
     voice=PiperVoice.load(sys.argv[1])

@@ -109,3 +109,22 @@ save("shield.png",np.dstack([t*.45,t*.85,t*1.0]))
 # ---- soft shock ring (quad) ---------------------------------------------------
 t=np.exp(-((R-.8)/.05)**2)+.5*np.exp(-np.clip(.8-R,0,1)*6)*(R<.8)+.0; t*=np.clip((1-R)/.08,0,1)*(.6+.6*polar(71,.8,1.0,.2))
 save("shock.png",np.dstack([t,t*.72,t*.45]))
+# ---- facility wall: clean composite panels, tile = 128 units --------------------
+yy=(Y%512); xx=(X%256); dx=np.minimum(xx,255-xx); dy=np.minimum(yy,511-yy); d=np.minimum(np.minimum(dx,dy),(dx+dy)*.5-5)
+hh=np.clip((d-2)/3,0,1); idx=(X//256+4*(Y//512)).astype(int); tn=np.random.RandomState(2).uniform(-1,1,16)[idx]
+gr=noise(1.4,81); fn=noise(.5,82); st=np.clip((noise(1.1,83,sx=1.4,sy=.1)-.5)*3,0,1)
+v=.72+tn*.03+(gr-.5)*.14+(fn-.5)*.05; rgb=tint(np.clip(v,0,1),col(60,66,74),col(226,230,233))
+band=((yy>70)&(yy<100)); rgb=np.where((band&(Y<512))[...,None],lerp(rgb,col(214,108,34)[None,None]*(.75+.4*gr[...,None]),.85),rgb)
+slot=((yy>380)&(yy<460)&(xx>50)&(xx<206)&(np.sin((yy-380)*2*np.pi/16)>0)&(idx%3==0)); rgb*=np.where(slot,.45,1)[...,None]
+for px,py in((18,18),(238,18),(18,494),(238,494)): q=np.hypot(xx-px,yy-py); rgb*=np.where(q<5,.62,1)[...,None]
+rgb*=(.35+.65*hh)[...,None]*(1-.25*st[...,None]*(1-fn[...,None]*.5)); save("wall.png",rgb)
+# ---- floor: large polished tiles, tile = 96 units ---------------------------------
+xx=X%512; yy=Y%512; d=np.minimum(np.minimum(xx,511-xx),np.minimum(yy,511-yy)); hh=np.clip((d-3)/3,0,1); chk=((X//512+Y//512)%2)
+v=.42+.06*chk+(gr-.5)*.2+(fn-.5)*.08; rgb=tint(np.clip(v,0,1),col(20,24,30),col(182,192,202)); sc=np.clip(1-abs(noise(1.2,86,sx=.5)-.5)*60,0,1); rgb=rgb*(.4+.6*hh)[...,None]+sc[...,None]*.05
+save("floor.png",rgb)
+# ---- door leaf: u 0 = inner edge, bottom = image bottom ----------------------------
+v=.5+(gr-.5)*.16+(noise(.7,87,sx=.08)-.5)*.1; rgb=tint(np.clip(v,0,1),col(26,34,44),col(170,184,198)); e=np.minimum(np.minimum(X,N-1-X),np.minimum(Y,N-1-Y)); rgb*=(.45+.55*np.clip(e/14,0,1))[...,None]
+hz=(((x*3+y*8)%1)<.5); m=(Y>820)&(Y<950)&(e>24); rgb=np.where(m[...,None],np.where(hz[...,None],col(236,166,16),col(20,20,22))*(.7+.5*gr[...,None]),rgb)
+ins=(X>90)&(X<940)&(Y>470)&(Y<770); q=np.minimum(np.minimum(X-90,940-X),np.minimum(Y-470,770-Y)); rgb*=np.where(ins,.72+.28*np.clip((q-6)/6,0,1)*0,1)[...,None]
+wn=(X>150)&(X<760)&(Y>150)&(Y<360); q=np.minimum(np.minimum(X-150,760-X),np.minimum(Y-150,360-Y)); rgb=np.where(wn[...,None],lerp(col(8,12,18)[None,None],col(70,170,215)[None,None],np.clip(q/90,0,1)[...,None]*.55+.12),rgb)
+rgb=np.where((X<16)[...,None],col(90,215,255),rgb); save("door.png",rgb)
