@@ -1,0 +1,1249 @@
+--@name Singularity-9 Black Hole Reactor
+--@author Singularity-9
+--@shared
+
+--[[
+    SINGULARITY-9 : a playable black hole reactor for StarfallEx.
+    Models, textures and sounds are streamed from YOUR public GitHub repository.
+
+    1. Upload the models/, textures/ and sounds/ folders to a PUBLIC repo.
+    2. Put the raw link to it in REPO below. Keep the trailing slash.
+    3. Place the chip on open, flat ground, about 500 x 550 units, 350 high.
+       The reactor builds itself behind the chip, with the console facing you.
+
+    E on a button = press    hold E on a slider = drag    hold E on a faulty cabinet = repair
+]]
+
+local REPO = "https://raw.githubusercontent.com/YOUR_NAME/YOUR_REPO/main/"
+
+local CFG = {
+    OWNER_ONLY    = false,  -- true: only you can touch the controls
+    COLLISION     = true,   -- spawn invisible collision props, so the reactor is solid
+    EAT_PROPS     = true,   -- your own props thrown into the core are consumed as fuel mass
+    BREACH_DAMAGE = 0,      -- blast damage of a meltdown. 0 = visual only
+    START_CREDITS = 600,
+    DIFFICULTY    = 1,      -- 0.5 relaxed, 1 normal, 2 brutal
+    VOLUME        = 1,      -- master volume
+    UI_FPS        = 15,     -- console refresh rate
+}
+
+------------------------------------------------------------------------------------------------
+-- SHARED LAYOUT  (reactor space: origin = floor under the core, +X = towards the console)
+------------------------------------------------------------------------------------------------
+local OFF, IGNITING, ONLINE, SCRAM, MELTDOWN, BREACH, REBUILD = 0, 1, 2, 3, 4, 5, 6
+local STATUS = {[0] = "OFFLINE", "IGNITION", "ONLINE", "SHUTDOWN", "MELTDOWN", "BREACH", "REBUILDING"}
+local IGNITE_TIME, MELT_TIME = 7.1, 40
+local CORE_Z, LIFT = 160, 40
+local CHIP_LOCAL = Vector(345, -112, 0)             -- where the chip sits in reactor space
+local DESK_POS, DESK_ANG = Vector(302, 0, 44), Angle(0, 90, 15.255)
+local DESK_W, DESK_H = 168, 46
+
+-- u, v are inches on the desk surface, origin in the middle
+local CONTROLS = {
+    {id = "inject",  kind = "slider", u = -68, v = 3, n = 1, name = "INJECTOR", hint = "Feeds matter. Raises mass, spin and heat"},
+    {id = "coils",   kind = "slider", u = -50, v = 3, n = 2, name = "COILS",    hint = "Containment strength. Costs power"},
+    {id = "cool",    kind = "slider", u = -32, v = 3, n = 3, name = "COOLANT",  hint = "Removes heat. Over 50% drains the tank"},
+    {id = "extract", kind = "slider", u = -14, v = 3, n = 4, name = "EXTRACT",  hint = "Turns spin into power"},
+    {id = "ignite",  kind = "button", u = 7,  v = 8,  r = 5, name = "IGNITE", hint = "Create the singularity", led = "green"},
+    {id = "mute",    kind = "button", u = 7,  v = -9, r = 5, name = "MUTE",   hint = "Silence the alarm for 30 s", led = "white"},
+    {id = "scram",   kind = "scram",  u = 27, v = 0,  r = 9, name = "SCRAM",  hint = "Emergency shutdown", led = "red"},
+    {id = "vent",    kind = "button", u = 47, v = 11,  r = 5, name = "VENT",   hint = "Dump heat, costs 20% coolant", led = "white"},
+    {id = "pulse",   kind = "button", u = 61, v = 11,  r = 5, name = "PULSE",  hint = "Graviton pulse: +25 field", led = "blue"},
+    {id = "fuel",    kind = "button", u = 75, v = 11,  r = 5, name = "FUEL",   hint = "Buy +40 matter for 250 cr", led = "orange"},
+    {id = "up1",     kind = "button", u = 44, v = -9, r = 5, name = "COIL+",  hint = "Upgrade magnet coils", led = "blue", up = 1},
+    {id = "up2",     kind = "button", u = 55, v = -9, r = 5, name = "COOL+",  hint = "Upgrade cooling loop", led = "blue", up = 2},
+    {id = "up3",     kind = "button", u = 66, v = -9, r = 5, name = "TURB+",  hint = "Upgrade power extraction", led = "blue", up = 3},
+    {id = "up4",     kind = "button", u = 77, v = -9, r = 5, name = "AUTO+",  hint = "Autopilot: coils, then coolant, then mass", led = "blue", up = 4},
+}
+-- repair cabinets: 1-6 coil pylons, 7 coolant valve, 8 matter silo
+local SITES = {}
+for i = 1, 6 do
+    local yaw = i * 60 - 30
+    SITES[i] = {id = "site" .. i, kind = "site", n = i, name = "COIL " .. i, hint = "Hold E to repair",
+        pos = Vector(math.cos(math.rad(yaw)) * 198.4, math.sin(math.rad(yaw)) * 198.4, 59), ang = Angle(0, yaw, 0)}
+end
+SITES[7] = {id = "site7", kind = "site", n = 7, name = "COOLANT VALVE", hint = "Hold E to close the leak", pos = Vector(101.4, 250, 59), ang = Angle()}
+SITES[8] = {id = "site8", kind = "site", n = 8, name = "MATTER SILO", hint = "Hold E to clear the jam", pos = Vector(101.4, -250, 59), ang = Angle()}
+
+local anchorPos, anchorAng                          -- set on both realms once known
+local ZERO = Angle()
+local function toWorld(pos, ang)
+    return localToWorld(pos, ang or ZERO, anchorPos, anchorAng)
+end
+
+-- where does a ray cross a panel? returns distance and the panel coordinates
+local function rayPanel(eye, dir, pos, ang)
+    local o = worldToLocal(eye, ZERO, pos, ang)
+    local tip = worldToLocal(eye + dir, ZERO, pos, ang)
+    return o, tip - o
+end
+
+local deskPos, deskAng
+local function deskHit(eye, dir)
+    if not deskPos then deskPos, deskAng = toWorld(DESK_POS, DESK_ANG) end
+    local o, d = rayPanel(eye, dir, deskPos, deskAng)
+    if d[3] > -0.01 or o[3] < 0 then return end
+    local t = -(o[3] - 1.5) / d[3]
+    if t > 120 then return end
+    return o[1] + d[1] * t, o[2] + d[2] * t
+end
+
+local function pick(eye, dir)
+    local u, v = deskHit(eye, dir)
+    if u and math.abs(u) < DESK_W / 2 and math.abs(v) < DESK_H / 2 then
+        for _, c in ipairs(CONTROLS) do
+            if c.kind == "slider" then
+                if math.abs(u - c.u) < 7 and math.abs(v - c.v) < 20 then return c, v end
+            elseif (u - c.u) ^ 2 + (v - c.v) ^ 2 < c.r * c.r then return c, v end
+        end
+        return
+    end
+    for _, s in ipairs(SITES) do
+        if not s.wpos then s.wpos, s.wang = toWorld(s.pos, s.ang) end
+        if eye:getDistanceSqr(s.wpos) < 14400 then
+            local o, d = rayPanel(eye, dir, s.wpos, s.wang)
+            if d[1] < -0.01 and o[1] > 0 then
+                local t = -o[1] / d[1]
+                if math.abs(o[2] + d[2] * t) < 15 and math.abs(o[3] + d[3] * t) < 24 then return s end
+            end
+        end
+    end
+end
+
+if SERVER then
+------------------------------------------------------------------------------------------------
+-- SERVER : placement, collision, simulation, scoring
+------------------------------------------------------------------------------------------------
+do
+    local cpos, eye = chip():getPos(), owner():getEyePos()
+    local away = Vector(cpos[1] - eye[1], cpos[2] - eye[2], 0)
+    if away:getLength() < 1 then away = Vector(-1, 0, 0) end
+    local yaw = math.round((-away):getAngle()[2] / 15) * 15        -- reactor +X points back at you
+    anchorAng = Angle(0, yaw, 0)
+    local tr = trace.line(cpos + Vector(0, 0, 8), cpos - Vector(0, 0, 200), chip())
+    local floor = tr.Hit and tr.HitPos[3] or cpos[3]
+    local off = localToWorld(CHIP_LOCAL, ZERO, Vector(), anchorAng)
+    anchorPos = Vector(cpos[1] - off[1], cpos[2] - off[2], floor)
+end
+local corePos = toWorld(Vector(0, 0, CORE_Z))
+
+local solids = {}
+if CFG.COLLISION then
+    local function cyl(x, y, z0, z1, r, n)
+        local t = {}
+        for i = 0, n - 1 do
+            local a = i / n * math.pi * 2
+            local px, py = x + math.cos(a) * r, y + math.sin(a) * r
+            t[#t + 1] = Vector(px, py, z0) t[#t + 1] = Vector(px, py, z1)
+        end
+        return t
+    end
+    local function box(yaw, x0, x1, y0, y1, z0, z1)
+        local t, c, s = {}, math.cos(math.rad(yaw)), math.sin(math.rad(yaw))
+        for _, x in ipairs({x0, x1}) do for _, y in ipairs({y0, y1}) do for _, z in ipairs({z0, z1}) do
+            t[#t + 1] = Vector(x * c - y * s, x * s + y * c, z)
+        end end end
+        return t
+    end
+    local body = {cyl(0, 0, 0, 14, 204, 24), cyl(0, 0, 14, 44, 142, 24), cyl(60, 250, 0, 130, 34, 12), cyl(60, -250, 0, 128, 34, 12)}
+    for i = 1, 6 do body[#body + 1] = box(i * 60 - 30, 150, 198, -20, 20, 14, 150) end
+    local desk = {box(0, 280, 324, -88, 88, 0, 40), box(0, 272, 280, -56, 56, 0, 68)}
+    for _, convexes in ipairs({body, desk}) do
+        local ok, p = pcall(prop.createCustom, anchorPos, anchorAng, convexes, true)
+        if ok and isValid(p) then
+            pcall(p.setColor, p, Color(255, 255, 255, 0))
+            pcall(p.setUnbreakable, p, true)
+            solids[#solids + 1] = p
+        else
+            print("[Singularity-9] No collision (props may be restricted here): " .. tostring(p))
+        end
+    end
+end
+
+local S, best = nil, {score = 0, name = "nobody"}
+pcall(function()
+    local d = json.decode(getUserdata())
+    if d and d.score then best = d end
+end)
+
+local function reset(keep)
+    local old = S
+    S = {
+        status = OFF, clock = 0, slider = {0, 0, 0, 0},
+        mass = 0, spin = 0, temp = 0, field = 0, tank = 100, fuel = 100,
+        coil = {100, 100, 100, 100, 100, 100}, leak = 0, jam = 0, wave = 0,
+        gross = 0, power = 0, demand = 0, nextDemand = 0, target = 0,
+        credits = CFG.START_CREDITS, score = 0, level = 1, matched = 0, onTarget = false, up = {0, 0, 0, 0},
+        cdVent = 0, cdPulse = 0, mute = 0, nextEvent = 40, warn = {},
+    }
+    if keep and old then
+        S.credits, S.up, S.tank, S.fuel = math.max(old.credits, 250), old.up, math.max(old.tank, 40), math.max(old.fuel, 30)
+        S.score, S.level = old.score, old.level
+    end
+end
+reset()
+
+local lastOperator = owner()
+local function event(kind, n)                       -- tells every client to play / log something
+    net.start("ev") net.writeString(kind) net.writeUInt(n or 0, 8) net.send()
+end
+local function deny(ply, why)
+    net.start("deny") net.writeString(why) net.send(ply)
+end
+local function warn(kind, on, delay)                -- spoken warnings, not more often than every 20 s
+    if on and (S.warn[kind] or 0) < timer.curtime() then
+        S.warn[kind] = timer.curtime() + (delay or 20)
+        event(kind)
+    end
+end
+local function saveBest()
+    if S.score > best.score then
+        best = {score = math.floor(S.score), name = isValid(lastOperator) and lastOperator:getName() or "operator"}
+        pcall(setUserdata, json.encode(best))
+        event("record")
+    end
+end
+local function coilHealth()
+    local h = 0
+    for i = 1, 6 do if S.coil[i] >= 100 then h = h + 1 end end
+    return h / 6
+end
+local function setStatus(s) S.status, S.clock = s, 0 end
+
+local function upgradeCost(i) return 500 * (S.up[i] + 1) ^ 2 end
+local PRESS = {
+    ignite = function(ply)
+        if S.status ~= OFF then return deny(ply, "Reactor must be OFFLINE") end
+        if S.slider[2] < 40 then return deny(ply, "Raise COILS above 40% first") end
+        if S.fuel < 5 then return deny(ply, "Not enough matter: buy FUEL") end
+        setStatus(IGNITING) event("ignition")
+    end,
+    scram = function(ply)
+        if S.status == MELTDOWN then return deny(ply, "SCRAM LOCKED OUT: restore the field above 30%!") end
+        if S.status ~= ONLINE and S.status ~= IGNITING then return deny(ply, "Nothing to shut down") end
+        setStatus(SCRAM) event("scram") saveBest()
+    end,
+    vent = function(ply)
+        if S.cdVent > 0 then return deny(ply, "Vents recharging") end
+        if S.tank < 20 then return deny(ply, "Coolant tank too low") end
+        S.temp, S.tank, S.cdVent = math.max(S.temp - 32, 0), S.tank - 20, 20
+        event("vent")
+    end,
+    pulse = function(ply)
+        if S.status ~= ONLINE and S.status ~= MELTDOWN then return deny(ply, "No singularity to stabilise") end
+        if S.cdPulse > 0 then return deny(ply, "Pulse emitters recharging") end
+        S.field, S.cdPulse = math.min(S.field + 25, 100), 25
+        event("pulse")
+    end,
+    fuel = function(ply)
+        if S.credits < 250 then return deny(ply, "You need 250 credits") end
+        if S.fuel > 95 then return deny(ply, "Silo is full") end
+        S.credits, S.fuel = S.credits - 250, math.min(S.fuel + 40, 100)
+        event("bought")
+    end,
+    mute = function() S.mute = 30 event("mute") end,
+}
+for i = 1, 4 do
+    PRESS["up" .. i] = function(ply)
+        if S.up[i] >= 3 then return deny(ply, "Already at maximum") end
+        local cost = upgradeCost(i)
+        if S.credits < cost then return deny(ply, "You need " .. cost .. " credits") end
+        S.credits, S.up[i] = S.credits - cost, S.up[i] + 1
+        event("upgrade", i)
+    end
+end
+
+-- players holding E: [entIndex] = {ply, control}
+local held = {}
+hook.add("KeyPress", "bhr", function(ply, key)
+    if key ~= IN_KEY.USE or not isValid(ply) then return end
+    if CFG.OWNER_ONLY and ply ~= owner() then return end
+    local eye = ply:getShootPos()
+    if eye:getDistanceSqr(anchorPos) > 600 * 600 then return end
+    local c, v = pick(eye, ply:getAimVector())
+    if not c then return end
+    lastOperator = ply
+    if c.kind == "slider" or c.kind == "site" then
+        local off = 0
+        if c.kind == "slider" then                  -- grabbing the knob keeps it under your aim, the track jumps to it
+            off = v - (c.v - 14 + S.slider[c.n] * 0.28)
+            if math.abs(off) > 4.5 then off = 0 end
+        end
+        held[ply:entIndex()] = {ply = ply, c = c, off = off}
+    else
+        event("press", c.index)
+        PRESS[c.id](ply)
+    end
+end)
+hook.add("KeyRelease", "bhr", function(ply, key)
+    if key == IN_KEY.USE and isValid(ply) then held[ply:entIndex()] = nil end
+end)
+for i, c in ipairs(CONTROLS) do c.index = i end
+
+local REPAIR = {
+    get = function(n) if n < 7 then return S.coil[n] < 100 elseif n == 7 then return S.leak > 0 else return S.jam > 0 end end,
+    add = function(n, amt)
+        if n < 7 then S.coil[n] = math.min(S.coil[n] + amt, 100) return S.coil[n] >= 100
+        elseif n == 7 then S.leak = math.max(S.leak - amt, 0) return S.leak <= 0
+        else S.jam = math.max(S.jam - amt, 0) return S.jam <= 0 end
+    end,
+}
+local function handleHeld(dt)
+    for k, h in pairs(held) do
+        if not isValid(h.ply) or not h.ply:isAlive() then held[k] = nil else
+            local eye, dir = h.ply:getShootPos(), h.ply:getAimVector()
+            if h.c.kind == "slider" then
+                local _, v = deskHit(eye, dir)
+                if v then S.slider[h.c.n] = math.clamp((v - h.off - h.c.v + 14) / 28, 0, 1) * 100 else held[k] = nil end
+            elseif pick(eye, dir) == h.c and REPAIR.get(h.c.n) then
+                if REPAIR.add(h.c.n, dt * 34) then
+                    S.credits, S.score = S.credits + 60, S.score + 60
+                    event("repaired", h.c.n)
+                end
+            end
+        end
+    end
+end
+
+local EVENTS = {
+    function()                                      -- coil fault
+        local ok = {}
+        for i = 1, 6 do if S.coil[i] >= 100 then ok[#ok + 1] = i end end
+        if #ok > 2 then local i = ok[math.random(#ok)] S.coil[i] = 0 event("coil", i) end
+    end,
+    function() if S.leak <= 0 then S.leak = 100 event("leak") end end,
+    function() if S.jam <= 0 then S.jam = 100 event("jam") end end,
+    function()                                      -- flare, announced 5 s ahead
+        event("flare")
+        timer.simple(5, function()
+            if S.status == ONLINE then S.temp, S.spin = S.temp + 26, math.min(S.spin + 18, 100) event("flarehit") end
+        end)
+    end,
+    function() S.wave = 10 event("wave") end,
+}
+
+local function simulate(dt)
+    local sl, hard = S.slider, CFG.DIFFICULTY
+    S.clock = S.clock + dt
+    S.cdVent, S.cdPulse, S.mute = math.max(S.cdVent - dt, 0), math.max(S.cdPulse - dt, 0), math.max(S.mute - dt, 0)
+    local st = S.status
+
+    -- the coolant loop runs in every state
+    local pump = S.tank > 0.5 and sl[3] / 100 or 0
+    S.tank = math.clamp(S.tank + (1.2 - pump * 2.4 - (S.leak > 0 and 3 or 0)) * dt, 0, 100)
+    local cooling = 0.02 + pump * 0.12 * (1 + 0.2 * S.up[2])
+
+    if st == ONLINE or st == MELTDOWN then
+        -- autopilot
+        -- the load on the field grows with every contract level, coil upgrades are the answer
+        local load = (S.mass * 0.7 + S.spin * 0.2 + S.temp * 0.15 + (S.wave > 0 and 24 or 0)) * (1 + math.min(S.level, 20) * 0.025 * hard)
+        local quality = coilHealth() * (1 + 0.15 * S.up[1])
+        if S.up[4] >= 1 then sl[2] = math.approach(sl[2], math.clamp((load + 8) / math.max(quality, 0.1), 0, 100), 25 * dt) end
+        if S.up[4] >= 2 then sl[3] = math.approach(sl[3], math.clamp((S.temp - 20) * 1.6, 5, S.tank < 25 and 45 or 100), 25 * dt) end
+        if S.up[4] >= 3 then sl[1] = math.approach(sl[1], math.clamp(22 + (50 - S.mass) * 4, 0, 100), 25 * dt) end
+
+        local inj = (S.fuel > 0 and S.jam <= 0) and sl[1] / 100 or 0
+        local ext, coils = sl[4] / 100, sl[2] / 100
+        S.fuel = math.max(S.fuel - inj * 0.5 * dt, 0)
+        S.mass = S.mass + (inj * 1.7 - 0.2 - 0.45 * (30 / math.max(S.mass, 6)) ^ 2) * dt
+        S.spin = math.clamp(S.spin + (inj * 3 * (1 - S.spin / 100) - ext * 2.2 * S.spin / 100 - 0.05) * dt, 0, 100)
+        S.temp = math.max(S.temp + (inj * 7 + ext * 1.8 + coils * coils * 1.2 - S.temp * cooling) * dt, 0)
+        S.wave = math.max(S.wave - dt, 0)
+
+        S.gross = 1250 * ext * (0.25 + S.spin / 100 * 0.95) * (0.4 + S.mass / 100 * 1.2) * (0.6 + 0.4 * math.min(S.temp / 50, 1)) * (1 + 0.15 * S.up[3])
+        S.power = math.max(S.gross - coils * 140 - pump * 60, 0)
+
+        -- containment
+        local strength = coils * 100 * quality
+        S.field = S.field + math.clamp((strength - load) * 0.25, -5 * hard, 4) * dt
+        if S.temp > 100 then S.field = S.field - 4 * hard * dt end
+        if S.mass > 100 then S.field = S.field - 6 * hard * dt end
+        S.field = math.clamp(S.field, 0, 100)
+
+        -- grid contract
+        S.nextDemand = S.nextDemand - dt
+        if S.nextDemand <= 0 then
+            S.nextDemand = math.random(35, 55)
+            S.target = (120 + math.min(S.level, 16) * 45) * (0.75 + math.random() * 0.5)
+        end
+        S.demand = math.approach(S.demand, S.target, 12 * dt)
+        local ratio = S.power / math.max(S.demand, 1)
+        S.onTarget = math.abs(ratio - 1) < 0.15
+        local pay = math.min(ratio, 1) * (S.onTarget and 9 or 3) * (1 + S.level * 0.12)
+        S.credits, S.score = S.credits + pay * dt, S.score + pay * dt * (S.onTarget and 2 or 1)
+        if S.onTarget and st == ONLINE then
+            S.matched = S.matched + dt
+            if S.matched >= 45 then S.matched, S.level, S.credits = 0, S.level + 1, S.credits + 150 event("level", math.min(S.level, 255)) end
+        end
+
+        warn("temp", S.temp > 85) warn("mass_low", S.mass < 16) warn("mass_high", S.mass > 88)
+        warn("field", S.field < 35 and st == ONLINE) warn("nofuel", S.fuel <= 0, 45)
+    else
+        S.spin, S.temp = math.max(S.spin - 12 * dt, 0), math.max(S.temp - S.temp * (cooling + 0.1) * dt, 0)
+        S.gross, S.power, S.wave, S.onTarget = 0, 0, 0, false
+    end
+
+    if st == IGNITING then
+        S.field = math.approach(S.field, 70, 12 * dt)
+        if S.slider[2] < 30 then setStatus(SCRAM) event("scram") return end
+        if S.clock >= IGNITE_TIME then
+            S.mass, S.spin, S.temp, S.field, S.fuel = 38, 15, 18, 70, S.fuel - 5
+            S.nextEvent, S.nextDemand, S.demand = 40, 0, 0
+            setStatus(ONLINE) event("online")
+        end
+    elseif st == ONLINE then
+        S.nextEvent = S.nextEvent - dt * hard
+        if S.nextEvent <= 0 then
+            S.nextEvent = math.random(28, 50) / (1 + math.min(S.level, 12) * 0.07)
+            EVENTS[math.random(#EVENTS)]()
+        end
+        if S.mass < 6 then
+            S.credits = math.max(S.credits - 300, 0)
+            setStatus(SCRAM) event("evaporated") saveBest()
+        elseif S.field <= 0 then
+            setStatus(MELTDOWN) event("meltdown")
+            for _ = 1, 2 do local i = math.random(6) S.coil[i] = 0 end
+        end
+    elseif st == MELTDOWN then
+        if S.field >= 30 and S.temp < 100 then
+            S.credits, S.score = S.credits + 500, S.score + 1000
+            setStatus(ONLINE) event("saved")
+        elseif S.clock >= MELT_TIME or S.mass < 6 then
+            setStatus(BREACH) event("breach") saveBest()
+            if CFG.BREACH_DAMAGE > 0 then
+                timer.simple(2.1, function() pcall(game.blastDamage, corePos, 700, CFG.BREACH_DAMAGE) end)
+            end
+        end
+    elseif st == SCRAM then
+        S.mass, S.field = math.max(S.mass - 9 * dt, 0), math.max(S.field - 8 * dt, 0)
+        if S.clock > 8 then S.mass, S.field = 0, 0 setStatus(OFF) event("ready") end
+    elseif st == BREACH then
+        S.field = 0
+        if S.clock > 9 then S.mass = 0 setStatus(REBUILD) end
+    elseif st == REBUILD and S.clock > 15 then
+        reset(true)
+        S.score, S.level = 0, 1
+        event("ready")
+    end
+end
+
+-- props that fall into the core become mass
+local function eatProps()
+    if not CFG.EAT_PROPS or (S.status ~= ONLINE and S.status ~= MELTDOWN) then return end
+    local found = find.inSphere(corePos, 260, function(e)
+        return e:getClass() == "prop_physics" and e:getOwner() == owner()
+    end)
+    for i = 1, math.min(#found, 12) do
+        local e = found[i]
+        pcall(function()
+            local to = corePos - e:getMassCenterW()
+            local dist, mass = to:getLength(), e:getMass()
+            if dist < 48 then
+                S.mass, S.temp = S.mass + math.clamp(mass / 40, 0.5, 6), S.temp + 3
+                event("ate")
+                e:remove()
+            else
+                e:applyForceCenter(to:getNormalized() * mass * math.clamp(9000 / dist, 20, 160))
+            end
+        end)
+    end
+end
+
+local function sendState()
+    net.start("st")
+    net.writeUInt(S.status, 3) net.writeFloat(S.clock)
+    for i = 1, 4 do net.writeUInt(math.floor(S.slider[i] + 0.5), 7) net.writeUInt(S.up[i], 2) end
+    for _, k in ipairs({"mass", "spin", "temp", "field", "tank", "fuel"}) do net.writeUInt(math.clamp(math.floor(S[k] * 8), 0, 2047), 11) end
+    for i = 1, 6 do net.writeUInt(math.floor(S.coil[i]), 7) end
+    net.writeUInt(math.ceil(S.leak), 7) net.writeUInt(math.ceil(S.jam), 7) net.writeBool(S.wave > 0)
+    net.writeUInt(math.floor(S.power), 13) net.writeUInt(math.floor(S.demand), 13)
+    net.writeUInt(math.floor(math.min(S.credits, 2 ^ 24 - 1)), 24) net.writeUInt(math.floor(math.min(S.score, 2 ^ 30)), 31)
+    net.writeUInt(math.min(S.level, 255), 8) net.writeUInt(math.floor(S.matched), 6) net.writeBool(S.onTarget)
+    net.writeUInt(math.ceil(S.cdVent), 5) net.writeUInt(math.ceil(S.cdPulse), 5) net.writeUInt(math.ceil(S.mute), 5)
+    net.writeUInt(math.min(best.score, 2 ^ 30), 31) net.writeString(string.sub(best.name, 1, 20))
+    net.send(nil, true)
+end
+
+net.receive("hi", function(_, ply)
+    net.start("hi")
+    net.writeVector(anchorPos) net.writeFloat(anchorAng[2])
+    net.writeUInt(#solids, 3)
+    for _, p in ipairs(solids) do net.writeEntity(p) end
+    net.send(ply)
+end)
+
+local last, sends = timer.curtime(), 0
+timer.create("bhr_tick", 0.1, 0, function()
+    local now = timer.curtime()
+    local dt = math.clamp(now - last, 0.02, 0.5)
+    last, sends = now, sends + 1
+    handleHeld(dt)
+    simulate(dt)
+    if sends % 2 == 0 then eatProps() end
+    if sends % 2 == 0 then pcall(sendState) end
+end)
+pcall(enableHud, owner(), true)
+
+else
+------------------------------------------------------------------------------------------------
+-- CLIENT : streaming, visuals, console screens, HUD, audio
+------------------------------------------------------------------------------------------------
+if string.find(REPO, "YOUR_NAME", 1, true) then
+    if player() == owner() then print("[Singularity-9] Open the script and set REPO to your raw GitHub link first.") end
+    return
+end
+
+local S = {status = OFF, clock = 0, slider = {0, 0, 0, 0}, up = {0, 0, 0, 0}, coil = {100, 100, 100, 100, 100, 100},
+    mass = 0, spin = 0, temp = 0, field = 0, tank = 100, fuel = 100, leak = 0, jam = 0, wave = false, power = 0, demand = 0,
+    credits = 0, score = 0, level = 1, matched = 0, onTarget = false, cdVent = 0, cdPulse = 0, mute = 0, best = 0, bestName = ""}
+-- V holds smoothed copies of S for the visuals
+local V = {mass = 0, spin = 0, temp = 0, field = 0, tank = 100, fuel = 100, power = 0, slider = {0, 0, 0, 0}, press = {}, energy = 0}
+local shockAt, pulseAt, flareAt, started = -100, -100, -100, false
+local denyText, denyUntil = "", 0
+local logLines, history = {"Awaiting operator."}, {}
+local function log(t) table.insert(logLines, 1, t) logLines[5] = nil end
+
+---------------------------------------------------------------- streaming
+local LOOPS   = {core = "loop_core", disk = "loop_disk", coolant = "loop_coolant", alarm = "loop_alarm", siren = "loop_siren"}
+local SHOTS   = {"ui_click", "ui_deny", "ui_reward", "repair", "ignite", "scram", "vent", "pulse", "breach"}
+local MODELS  = {"base", "pylon", "crown", "rings", "core", "effects", "console", "controls", "plant", "screens"}
+local TEXTURES = {"hull", "hull_normal", "dark", "copper", "hazard", "rock", "accretion", "halo", "energy", "jet", "shield", "shock"}
+local meshes, tex, holders, sounds = {}, {}, {}, {}
+local loaded, total, loadError = 0, #MODELS + #TEXTURES, nil
+
+local function fail(what)
+    loadError = what
+    print("[Singularity-9] Could not load " .. what .. ". Is the repo public and REPO correct?")
+end
+
+-- each texture lives in the render target of one holder material and is shared by name
+local function loadTextures()
+    for _, name in ipairs(TEXTURES) do
+        local file = name .. (name == "hull_normal" and ".png" or ".jpg")   -- normals need lossless
+        local m = material.create("UnlitGeneric")
+        holders[name] = m
+        m:setTextureURL("$basetexture", REPO .. "textures/" .. file, function(ok)
+            if not ok then fail("textures/" .. file) loaded = loaded + 1 end
+        end, function()
+            loaded = loaded + 1
+        end)
+        tex[name] = m:getTexture("$basetexture")
+    end
+end
+
+local jobs = {}                                     -- mesh parsing runs in slices, to stay inside the CPU quota
+local function loadModel(i)
+    local name = MODELS[i]
+    if not name then return end
+    if not http.canRequest() then return timer.simple(0.3, function() loadModel(i) end) end
+    http.get(REPO .. "models/" .. name .. ".obj", function(body, _, _, code)
+        if code and code ~= 200 then fail("models/" .. name .. ".obj (HTTP " .. code .. ")") return end
+        jobs[#jobs + 1] = coroutine.wrap(function()
+            for group, m in pairs(mesh.createFromObj(body, true)) do meshes[name .. "." .. group] = m end
+            loaded = loaded + 1
+            return true
+        end)
+        loadModel(i + 1)
+    end, function(err) fail("models/" .. name .. ".obj (" .. tostring(err) .. ")") end)
+end
+
+---------------------------------------------------------------- audio
+local corePos, deskWorld
+local function url(name) return REPO .. "sounds/" .. name .. ".ogg" end
+local function loadSounds()
+    if not hasPermission("bass.loadURL", REPO) then return end
+    for key, file in pairs(LOOPS) do
+        pcall(bass.loadURL, url(file), "3d noplay noblock", function(snd)
+            if not snd then return end
+            snd:setLooping(true) snd:setFade(250, 2600) snd:setVolume(0) snd:setPos(corePos)
+            snd:play()
+            sounds[key] = {snd = snd, vol = 0}
+        end)
+    end
+    for _, file in ipairs(SHOTS) do
+        pcall(bass.loadURL, url(file), "3d noplay noblock", function(snd)
+            if snd then snd:setFade(file:sub(1, 3) == "ui_" and 120 or 400, 4000) sounds[file] = {snd = snd} end
+        end)
+    end
+end
+local function shot(file, pos, vol)
+    local s = sounds[file]
+    if not s or not isValid(s.snd) then return end
+    s.snd:setPos(pos or corePos) s.snd:setVolume((vol or 1) * CFG.VOLUME)
+    s.snd:pause() s.snd:setTime(0) s.snd:play()
+end
+local voiceQueue, voiceBusy = {}, 0
+local function say(name)
+    if #voiceQueue < 3 then voiceQueue[#voiceQueue + 1] = name end
+end
+local function updateVoice(now)
+    if now < voiceBusy or not voiceQueue[1] or bass.soundsLeft() < 1 then return end
+    local name = table.remove(voiceQueue, 1)
+    voiceBusy = now + 6
+    pcall(bass.loadURL, url("voice_" .. name), "3d noblock", function(snd)
+        if not snd then voiceBusy = 0 return end
+        snd:setFade(400, 3500) snd:setPos(corePos) snd:setVolume(1.6 * CFG.VOLUME)
+        local len = snd:getLength()
+        voiceBusy = timer.curtime() + math.max(len - 1, 0.5)
+        timer.simple(len + 0.3, function() if isValid(snd) then snd:stop() end end)
+    end)
+end
+local function loop(key, vol, pitch, dt)
+    local s = sounds[key]
+    if not s or not isValid(s.snd) then return end
+    s.vol = math.approach(s.vol, vol, dt * 1.2)
+    s.snd:setVolume(s.vol * CFG.VOLUME)
+    if pitch then s.snd:setPitch(pitch) end
+end
+
+---------------------------------------------------------------- materials
+local F_MODEL, F_ADD, F_NOCULL, F_NOFOG, F_HALFLAMBERT = 2048, 128, 8192, 16384, 134217728
+local mats = {}
+local function lit(name, texture, bump)
+    local m = material.create("VertexLitGeneric")
+    m:setInt("$flags", F_MODEL + F_HALFLAMBERT)
+    m:setTexture("$basetexture", tex[texture])
+    if bump then
+        m:setTexture("$bumpmap", tex[bump])
+        m:setInt("$phong", 1) m:setFloat("$phongboost", 1.6) m:setFloat("$phongexponent", 22)
+        m:setVector("$phongtint", Vector(1, 1, 1)) m:setVector("$phongfresnelranges", Vector(0.25, 0.6, 1))
+    end
+    mats[name] = m
+end
+local function unlit(name, texture, r, g, b, additive)
+    local m = material.create("UnlitGeneric")
+    m:setInt("$flags", F_MODEL + F_NOCULL + (additive and F_ADD + F_NOFOG or 0))
+    if texture then m:setTexture("$basetexture", tex[texture]) end
+    m:setVector("$color", Vector(r, g, b))
+    mats[name] = m
+end
+local tint = Vector()
+local function setTint(name, r, g, b, k)
+    k = k or 1
+    tint:set(Vector(r * k, g * k, b * k))
+    mats[name]:setVector("$color", tint)
+end
+
+local LEDS = {green = {0.25, 1, 0.45}, red = {1, 0.14, 0.1}, blue = {0.25, 0.7, 1}, orange = {1, 0.55, 0.15}, white = {0.85, 0.9, 1}}
+local function buildMaterials()
+    render.createRenderTarget("ui")
+    lit("hull", "hull", "hull_normal") lit("dark", "dark") lit("copper", "copper") lit("hazard", "hazard") lit("rock", "rock")
+    unlit("black", "energy", 0, 0, 0)
+    unlit("glow", "energy", 0.2, 0.7, 1) unlit("fault", "energy", 1, 0.1, 0.05) unlit("coolant", "energy", 0.1, 0.5, 0.9) unlit("matter", "energy", 1, 0.5, 0.1)
+    unlit("disk", "accretion", 1, 1, 1, true) unlit("disk2", "accretion", 0.5, 0.5, 0.5, true) unlit("halo", "halo", 1, 1, 1, true)
+    unlit("jet", "jet", 1, 1, 1, true) unlit("shield", "shield", 0.4, 0.4, 0.4, true) unlit("shock", "shock", 1, 1, 1, true) unlit("arc", "energy", 0.5, 0.8, 1, true)
+    for k, c in pairs(LEDS) do unlit("led_" .. k, "energy", c[1], c[2], c[3]) end
+    unlit("ui", nil, 1, 1, 1)
+    mats.ui:setTextureRenderTarget("$basetexture", "ui")
+end
+
+---------------------------------------------------------------- scene
+local BASE_MODEL = "models/hunter/plates/plate.mdl"
+local parts = {}
+local function part(key, meshName, mat, pos, ang, glow, bounds, scale)
+    local m = meshes[meshName]
+    if not m then return end
+    local wp, wa = toWorld(pos, ang)
+    local h = hologram.create(wp, wa, BASE_MODEL)
+    if not h then return end
+    h:setMesh(m)
+    h:setMeshMaterial(mats[mat])
+    local b = bounds or 340
+    h:setRenderBounds(Vector(-b, -b, -b), Vector(b, b, b))
+    if scale then h:setScale(scale) end
+    if glow then h:setRenderGroup(RENDERGROUP.TRANSLUCENT) end
+    if key then parts[key] = h end
+    return h
+end
+
+local MAT_OF = {hull = "hull", dark = "dark", glow = "glow", hazard = "hazard", coil = "copper"}
+local rocks, arcs, pylonGlow = {}, {}, {}
+local function buildScene()
+    local up, core = Vector(0, 0, LIFT), Vector(0, 0, CORE_Z)
+    for _, g in ipairs({"hull", "dark", "hazard", "glow"}) do
+        part(nil, "base." .. g, MAT_OF[g], up)
+        part(nil, "console." .. g, MAT_OF[g], up)
+        part(nil, "crown." .. g, MAT_OF[g], up)
+    end
+    part(nil, "crown.coil", "copper", up)
+    for i = 1, 6 do
+        for _, g in ipairs({"hull", "dark", "hazard", "glow", "coil"}) do
+            local h = part(nil, "pylon." .. g, MAT_OF[g], up, Angle(0, i * 60 - 30, 0))
+            if g == "glow" then pylonGlow[i] = h end
+        end
+        arcs[i] = part(nil, "effects.arc" .. ((i - 1) % 3 + 1), "arc", Vector(math.cos(math.rad(i * 60 - 30)) * 129, math.sin(math.rad(i * 60 - 30)) * 129, CORE_Z),
+            Angle(0, i * 60 + 150, 0), true, 80, Vector(57, 57, 57))
+    end
+    for i = 1, 3 do
+        for _, g in ipairs({"hull", "dark", "glow"}) do part("ring" .. i .. g, "rings.ring" .. i .. "_" .. g, MAT_OF[g], core, nil, false, 150) end
+    end
+    -- the singularity itself
+    part("horizon", "core.sphere", "black", core, nil, false, 60)
+    part("disk", "core.disk", "disk", core, nil, true, 90) part("disk2", "core.disk", "disk2", core, nil, true, 90)
+    part("halo", "core.quad", "halo", core, nil, true, 110)
+    part("jetUp", "core.jet", "jet", core, nil, true, 200) part("jetDown", "core.jet", "jet", core, Angle(180, 0, 0), true, 200)
+    part("shield", "core.shield", "shield", core, nil, true, 90)
+    part("shock", "core.quad", "shock", core, nil, true, 1500)
+    for i = 1, 10 do
+        local h = part(nil, "effects.rock" .. (i % 2 + 1), "rock", core, nil, false, 20)
+        rocks[i] = {h = h, r = 60 + i * 4, a = i * 137, inc = (i % 5 - 2) * 7, size = 1.2 + (i * 7 % 5) * 0.45}
+    end
+    -- plant
+    local tank, silo = Vector(60, 250, LIFT), Vector(60, -250, LIFT)
+    part(nil, "plant.tank_hull", "hull", tank) part(nil, "plant.tank_dark", "dark", tank) part(nil, "plant.tank_hazard", "hazard", tank)
+    part("liquid", "plant.tank_liquid", "coolant", Vector(60, 250, 17), nil, false, 100)
+    part(nil, "plant.silo_hull", "hull", silo) part(nil, "plant.silo_dark", "dark", silo) part(nil, "plant.silo_hazard", "hazard", silo)
+    part(nil, "plant.silo_glow", "matter", silo)
+    part(nil, "plant.pipe_dark", "dark", up) part(nil, "plant.pipe_glow", "coolant", up)
+    part(nil, "plant.trunk_hull", "hull", up) part(nil, "plant.trunk_dark", "dark", up) part(nil, "plant.trunk_glow", "glow", up)
+    -- screens share one render target, their UVs pick a region of it
+    for _, g in ipairs({"left", "right", "riser", "desk"}) do part(nil, "screens." .. g, "ui", up) end
+    for i, s in ipairs(SITES) do part(nil, "screens.site" .. i, "ui", s.pos, s.ang) end
+    -- desk controls
+    for _, c in ipairs(CONTROLS) do
+        local function at(v, n) return localToWorld(Vector(c.u, v, n), ZERO, DESK_POS, DESK_ANG) end
+        if c.kind == "slider" then
+            part(nil, "controls.track", "dark", at(c.v, 0), DESK_ANG, false, 40)
+            c.knob, c.led = part(nil, "controls.knob", "hull", at(c.v, 0), DESK_ANG, false, 20), part(nil, "controls.knob_led", "led_orange", at(c.v, 0), DESK_ANG, false, 20)
+        else
+            local pre = c.kind == "scram" and "scram_" or ""
+            part(nil, "controls." .. pre .. "bezel", c.kind == "scram" and "hazard" or "dark", at(c.v, 0), DESK_ANG, false, 20)
+            c.cap = part(nil, "controls." .. pre .. "cap", "led_" .. c.led, at(c.v, 0), DESK_ANG, false, 20)
+        end
+    end
+end
+
+---------------------------------------------------------------- per-frame animation
+local coreLight, deskLight
+pcall(function()
+    coreLight = light.create(Vector(), 800, 3, Color(255, 150, 60))
+    deskLight = light.create(Vector(), 220, 1, Color(90, 180, 255))
+end)
+local spinDisk, gim, scroll = 0, {0, 0, 0}, 0
+local uvMat = Matrix()
+local function hide(h, b) if h then h:setNoDraw(b) end end
+local function place(h, pos, ang)
+    if not h then return end
+    local p, a = toWorld(pos, ang)
+    h:setPos(p) if ang then h:setAngles(a) end
+end
+local STATE_TINT = {[0] = {0.10, 0.28, 0.45}, {0.95, 0.7, 0.2}, {0.2, 0.75, 1}, {0.9, 0.45, 0.15}, {1, 0.08, 0.04}, {1, 0.3, 0.1}, {0.35, 0.04, 0.02}}
+
+local function animate(now, dt)
+    local k = 1 - math.exp(-dt * 5)
+    for _, f in ipairs({"mass", "spin", "temp", "field", "tank", "fuel", "power"}) do V[f] = V[f] + (S[f] - V[f]) * k end
+    for i = 1, 4 do V.slider[i] = V.slider[i] + (S.slider[i] - V.slider[i]) * math.min(k * 2.5, 1) end
+    local st = S.status
+    local live = st == ONLINE or st == MELTDOWN or st == SCRAM or (st == BREACH and now - shockAt < 0)
+    local charge = st == IGNITING and math.clamp(S.clock / IGNITE_TIME, 0, 1) or 0
+    local goal = live and 0.35 + V.spin / 160 + V.power / 2200 or charge * 1.4
+    if st == MELTDOWN then goal = 1.8 elseif st == BREACH then goal = now < shockAt and 3 or 0 end
+    V.energy = V.energy + (goal - V.energy) * (1 - math.exp(-dt * 1.4))
+    local E = V.energy
+    local core = Vector(0, 0, CORE_Z)
+    local flash = math.max(0, 1 - (now - pulseAt) / 1.2)
+    local flare = math.max(0, 1 - (now - flareAt) / 3)
+
+    -- colours
+    local t = STATE_TINT[st]
+    local blink = st == MELTDOWN and 0.45 + 0.55 * math.abs(math.sin(now * 5)) or 0.85 + 0.15 * math.sin(now * 2)
+    setTint("glow", t[1], t[2], t[3], blink * (0.8 + E * 0.25))
+    setTint("fault", 1, 0.1, 0.04, math.sin(now * 9) > 0 and 1.1 or 0.15)
+    setTint("coolant", 0.1, 0.45 + V.slider[3] / 400, 0.85, 0.7 + V.slider[3] / 250)
+    setTint("matter", 1, 0.5, 0.12, S.jam > 0 and 0.15 or 0.25 + V.fuel / 120)
+    for i = 1, 6 do if pylonGlow[i] then pylonGlow[i]:setMeshMaterial(S.coil[i] < 100 and mats.fault or mats.glow) end end
+    scroll = (scroll + dt * (0.15 + E * 0.6)) % 1
+    uvMat:setTranslation(Vector(0, scroll, 0))
+    mats.glow:setMatrix("$basetexturetransform", uvMat) mats.arc:setMatrix("$basetexturetransform", uvMat) mats.coolant:setMatrix("$basetexturetransform", uvMat)
+
+    -- gimbal: every ring is carried by the one outside it, the outer axle rests on two coil emitters
+    gim[1], gim[2], gim[3] = gim[1] + dt * E * 26, gim[2] + dt * E * 43, gim[3] - dt * E * 64
+    local shake = (st == MELTDOWN or S.wave) and 1.1 or 0
+    local wob = Vector(math.sin(now * 31) * shake, math.sin(now * 37) * shake, math.sin(now * 29) * shake)
+    local ang = Angle(0, 30, 0)
+    for i = 1, 3 do
+        local _, a = localToWorld(Vector(), Angle(0, i == 1 and 0 or 90, gim[i]), Vector(), ang)
+        ang = a
+        for _, g in ipairs({"hull", "dark", "glow"}) do place(parts["ring" .. i .. g], core + wob, ang) end
+    end
+
+    -- singularity
+    local Rh = live and 11 + V.mass * 0.17 or 0
+    if st == SCRAM then Rh = Rh * math.clamp(V.mass / 25, 0, 1) end
+    if st == BREACH and now < shockAt then Rh = 24 * math.clamp((shockAt - now) / 1.6, 0.05, 1) end
+    if charge > 0.75 then Rh = (charge - 0.75) * 16 end
+    local on = Rh > 0.6
+    for _, n in ipairs({"horizon", "disk", "disk2", "halo", "jetUp", "jetDown"}) do hide(parts[n], not on) end
+    if on then
+        local pulse = 1 + math.sin(now * 6) * 0.012 + flash * 0.25
+        parts.horizon:setScale(Vector(Rh, Rh, Rh))
+        spinDisk = (spinDisk + dt * (60 + V.spin * 3.2 + flare * 300)) % 360
+        local feed = 0.4 + V.slider[1] / 100 * 0.6
+        if S.jam > 0 or V.fuel < 0.2 then feed = 0.4 end
+        local Rd = Rh * (2.5 + feed * 0.75) * pulse
+        parts.disk:setScale(Vector(Rd, Rd, 1)) parts.disk2:setScale(Vector(Rd * 1.12, Rd * 1.12, 1))
+        place(parts.disk, core, Angle(3, -spinDisk, 0)) place(parts.disk2, core + Vector(0, 0, 0.6), Angle(-3, -spinDisk * 0.57 + 40, 2))
+        local hot = 0.55 + feed * 0.5 + flare * 1.2 + V.temp / 300
+        local blue = math.clamp((V.temp - 55) / 60, 0, 1)                -- overheating shifts the disk to blue-white
+        setTint("disk", 1 - blue * 0.25, 1 + blue * 0.4, 1 + blue * 2.2, hot) setTint("disk2", 1, 1 + blue * 0.4, 1 + blue * 2.2, hot * 0.45)
+        setTint("halo", 1 - blue * 0.2, 1 + blue * 0.35, 1 + blue * 2, 0.7 + hot * 0.35)
+        local Q = Rh / 0.30
+        parts.halo:setScale(Vector(1, Q * pulse, Q * pulse))
+        local J = V.slider[4] / 100 * (0.35 + V.spin / 130) + flare * 0.5
+        if st == SCRAM then J = 0 end
+        local len, wid = (100 + math.sin(now * 23) * 3) * math.min(J * 1.6, 1), 14 + J * 16
+        parts.jetUp:setScale(Vector(wid, wid, math.max(len, 0.1))) parts.jetDown:setScale(Vector(wid, wid, math.max(len, 0.1)))
+        setTint("jet", 1, 1, 1, math.min(0.35 + J, 1.4) * (0.9 + 0.1 * math.sin(now * 41)))
+    end
+
+    -- containment bubble: thin and red when the field is weak
+    local f = V.field / 100
+    local showShield = f > 0.01 and st ~= OFF
+    hide(parts.shield, not showShield)
+    if showShield then
+        local weak, r = 1 - math.clamp(f * 1.6, 0, 1), 72 + flash * 9 + (S.wave and math.sin(now * 17) * 2 or 0)
+        parts.shield:setScale(Vector(r, r, r))
+        place(parts.shield, core, Angle(0, now * 6 % 360, 0))
+        local flick = weak > 0.4 and (0.5 + math.random() * 0.5) or 1
+        setTint("shield", 0.5 + weak * 1.6, 1 - weak * 0.75, 1 - weak * 0.9, (0.16 + weak * 0.35 + flash * 1.2) * flick)
+    end
+
+    -- lightning between coils and bubble
+    for i, h in ipairs(arcs) do
+        local alive = showShield and S.coil[i] >= 100 and math.random() < 0.10 + charge * 0.6 + V.slider[2] / 500 + flash
+        hide(h, not alive)
+        if alive then
+            place(h, Vector(math.cos(math.rad(i * 60 - 30)) * 129, math.sin(math.rad(i * 60 - 30)) * 129, CORE_Z), Angle(math.random(-9, 9), i * 60 + 150 + math.random(-9, 9), math.random(360)))
+        end
+    end
+
+    -- matter falling in, faster as it gets closer
+    local feeding = live and st ~= SCRAM and S.jam <= 0 and V.fuel > 0.2 and V.slider[1] / 100 or 0
+    for i, r in ipairs(rocks) do
+        local vis = feeding > 0.02 and i <= math.ceil(feeding * 10)
+        hide(r.h, not vis)
+        if vis and r.h then
+            r.r = r.r - dt * (3 + 260 / r.r) * (0.5 + feeding)
+            r.a = r.a + dt * 5200 / r.r
+            if r.r < Rh then r.r = 66 + math.random() * 14 end
+            local a, s = math.rad(-r.a), r.size * math.clamp((r.r - Rh) / 30, 0.15, 1)
+            place(r.h, core + Vector(math.cos(a) * r.r, math.sin(a) * r.r, math.sin(a + i) * r.r * r.inc / 90), Angle(r.a * 2, r.a, 0))
+            r.h:setScale(Vector(s, s, s))
+        end
+    end
+
+    -- shock wave: breach, or a small one for each graviton pulse
+    local sh, age, size = parts.shock, now - shockAt, 900
+    if age < 0 or age > 2.5 then age, size = (now - pulseAt) * 1.6, 130 end
+    local showShock = age >= 0 and age < 1.6
+    hide(sh, not showShock)
+    if showShock and sh then
+        local r = size * (1 - (1 - age / 1.6) ^ 3)
+        sh:setScale(Vector(1, r + 1, r + 1))
+        setTint("shock", size > 200 and 1 or 0.35, size > 200 and 0.9 or 0.8, 1.2, (1 - age / 1.6) * 1.8)
+    end
+
+    -- tank, sliders, buttons
+    if parts.liquid then parts.liquid:setScale(Vector(1, 1, math.max(V.tank * 0.91, 0.5))) end
+    for i, c in ipairs(CONTROLS) do
+        local function at(v, n) return localToWorld(Vector(c.u, v, n), ZERO, DESK_POS, DESK_ANG) end
+        if c.kind == "slider" then
+            local v = c.v - 14 + V.slider[c.n] * 0.28
+            place(c.knob, at(v, 0)) place(c.led, at(v, 0))
+        elseif c.cap then
+            local down = math.max(0, 1 - (now - (V.press[i] or -9)) / 0.25)
+            place(c.cap, at(c.v, -down * 1.1))
+        end
+    end
+
+    -- light
+    if coreLight then
+        local b = on and 2.2 + flare * 3 + E or charge * 2
+        if now - shockAt >= 0 and now - shockAt < 3 then b = 9 * (1 - (now - shockAt) / 3) end
+        coreLight:setPos(corePos)
+        if st == MELTDOWN then coreLight:setColor(Color(255, 60, 30)) elseif st == IGNITING then coreLight:setColor(Color(120, 190, 255)) else coreLight:setColor(Color(255, 165, 85)) end
+        coreLight:setBrightness(math.clamp(b, 0, 9))
+        deskLight:setPos(deskWorld)
+        if b > 0.05 then pcall(coreLight.draw, coreLight) end
+        pcall(deskLight.draw, deskLight)
+    end
+
+    -- audio
+    if sounds.core then
+        loop("core", live and 0.55 + E * 0.35 or charge * 0.5, 0.75 + E * 0.3, dt)
+        loop("disk", on and feeding * 0.7 + 0.1 + flare or 0, 0.8 + V.spin / 180, dt)
+        loop("coolant", V.slider[3] / 100 * (V.tank > 1 and 0.5 or 0), 0.85 + V.slider[3] / 400, dt)
+        local bad = live and (V.temp > 85 or V.field < 35 or V.mass > 88 or V.mass < 16) and st == ONLINE
+        loop("alarm", bad and S.mute <= 0 and 0.35 or 0, nil, dt)
+        loop("siren", st == MELTDOWN and (S.mute > 0 and 0.12 or 0.7) or 0, nil, dt)
+        updateVoice(now)
+    end
+end
+
+-- billboards turn to each player's own eye
+local function faceEye()
+    local eye = eyePos()
+    if parts.halo then parts.halo:setAngles((eye - corePos):getAngle()) end
+    if parts.shock then parts.shock:setAngles((eye - corePos):getAngle()) end
+end
+
+---------------------------------------------------------------- console screens
+local FONT = {
+    tiny = render.createFont("Roboto Mono", 17, 600, true), small = render.createFont("Roboto Mono", 22, 700, true),
+    mid = render.createFont("Roboto", 30, 700, true), big = render.createFont("Roboto", 52, 800, true), huge = render.createFont("Roboto", 84, 900, true),
+}
+local C = {
+    bg = Color(5, 9, 15), panel = Color(12, 20, 31), line = Color(34, 56, 78), dim = Color(110, 140, 165), text = Color(214, 232, 245),
+    cyan = Color(80, 210, 255), green = Color(80, 240, 150), orange = Color(255, 165, 60), red = Color(255, 62, 48), black = Color(0, 0, 0), dark = Color(24, 38, 54),
+}
+local function rect(c, x, y, w, h) render.setColor(c) render.drawRect(x, y, w, h) end
+local function text(f, c, x, y, t, ax, ay) render.setFont(FONT[f]) render.setColor(c) render.drawSimpleText(x, y, t, ax or 0, ay or 0) end
+local function arc(c, x, y, r, w, a0, a1, step)
+    render.setColor(c)
+    local len = 2 * r * math.sin(math.rad(step / 2)) + 1.5
+    for a = a0 + step / 2, a1, step do
+        local q = math.rad(a)
+        render.drawRectRotated(x + math.cos(q) * r, y + math.sin(q) * r, w, len, -a)
+    end
+end
+local function comma(n) return string.comma(math.floor(n)) end
+local function mmss(s) return string.format("%d:%02d", math.floor(s / 60), math.floor(s % 60)) end
+
+local function statusColor()
+    if S.status == ONLINE then return C.green elseif S.status == MELTDOWN or S.status == BREACH then return C.red elseif S.status == OFF then return C.dim end
+    return C.orange
+end
+local function bar(x, y, w, name, val, unit, lo, hi, good0, good1)
+    local bad = val < lo or val > hi
+    local c = bad and (math.floor(timer.curtime() * 4) % 2 == 0 and C.red or C.orange) or ((val >= good0 and val <= good1) and C.cyan or C.orange)
+    if S.status == OFF or S.status == REBUILD then c = C.dim end
+    text("tiny", C.dim, x, y, name) text("tiny", C.text, x + w, y, string.format("%d", val) .. unit, 2)
+    rect(C.dark, x, y + 20, w, 14)
+    rect(c, x, y + 20, w * math.clamp(val / 100, 0, 1), 14)
+    if lo > 0 then rect(C.red, x + w * lo / 100, y + 17, 2, 20) end
+    if hi < 100 then rect(C.red, x + w * hi / 100, y + 17, 2, 20) end
+end
+
+local function advice()                             -- one line that teaches the game
+    local st = S.status
+    if st == OFF then
+        if S.slider[2] < 40 then return "Set COILS above 40%, COOLANT near 40%, then press IGNITE" end
+        if S.fuel < 5 then return "Buy FUEL, then press IGNITE" end
+        return "Ready. Press IGNITE"
+    elseif st == IGNITING then return "Collapsing matter seed. Keep COILS above 30%"
+    elseif st == MELTDOWN then return "BREACH IN " .. math.max(0, math.ceil(MELT_TIME - S.clock)) .. " s   PULSE, COILS TO MAX, REPAIR FAULTS"
+    elseif st == BREACH then return "CONTAINMENT LOST"
+    elseif st == REBUILD then return "Drones rebuilding: " .. math.max(0, math.ceil(15 - S.clock)) .. " s"
+    elseif st == SCRAM then return "Evaporating singularity" end
+    for i = 1, 6 do if S.coil[i] < 100 then return "COIL " .. i .. " FAULT: run to the red pylon and hold E" end end
+    if S.leak > 0 then return "COOLANT LEAK: hold E at the coolant tank" end
+    if S.jam > 0 then return "INJECTOR JAM: hold E at the matter silo" end
+    if S.wave then return "GRAVITATIONAL WAVE: raise COILS now" end
+    if S.temp > 85 then return "OVERHEATING: raise COOLANT, lower INJECTOR, or VENT" end
+    if S.field < 35 then return "FIELD WEAK: raise COILS or hit PULSE" end
+    if S.mass < 16 then return "SINGULARITY EVAPORATING: raise INJECTOR" end
+    if S.mass > 88 then return "TOO MASSIVE: cut INJECTOR and let it evaporate" end
+    if S.fuel < 10 then return "MATTER LOW: buy FUEL" end
+    if S.onTarget then return "On target. Hold this output to level up" end
+    if S.power < S.demand then return "Below grid demand: raise EXTRACT" end
+    return "Above grid demand: lower EXTRACT"
+end
+local function urgent()
+    if S.status == MELTDOWN or S.status == BREACH then return true end
+    if S.status ~= ONLINE then return false end
+    for i = 1, 6 do if S.coil[i] < 100 then return true end end
+    return S.leak > 0 or S.jam > 0 or S.wave or S.temp > 85 or S.field < 35 or S.mass < 16 or S.mass > 88
+end
+
+local function drawCore(x, y)
+    text("mid", C.text, x + 18, y + 12, "SINGULARITY-9")
+    local sc = statusColor()
+    rect(sc, x + 330, y + 14, 164, 30) text("small", C.black, x + 412, y + 29, STATUS[S.status], 1, 1)
+    rect(C.line, x + 18, y + 54, 476, 2)
+    -- live diagram: ring = field, disc = mass, orbiting dots = spin
+    local cx, cy, now = x + 128, y + 188, timer.curtime()
+    arc(C.dark, cx, cy, 100, 12, -90, 270, 6)
+    arc(V.field < 35 and C.red or C.cyan, cx, cy, 100, 12, -90, -90 + 360 * V.field / 100, 6)
+    if S.status ~= OFF and S.status ~= REBUILD and V.mass > 1 then
+        local r = 14 + V.mass * 0.42
+        for i = 1, 26 do
+            local a = i / 26 * math.pi * 2 + now * (0.6 + V.spin / 20)
+            render.setColor(i % 3 == 0 and C.text or C.orange)
+            render.drawRect(cx + math.cos(a) * (r + 12) - 2, cy + math.sin(a) * (r + 12) * 0.92 - 2, 5, 5)
+        end
+        arc(C.orange, cx, cy, r, 4, 0, 360, 10)
+    else
+        text("small", C.dim, cx, cy, "NO CORE", 1, 1)
+    end
+    text("tiny", C.dim, cx, y + 304, "FIELD " .. math.floor(V.field) .. "%", 1)
+    local bx = x + 262
+    bar(bx, y + 70, 230, "MASS", V.mass, " M", 16, 88, 30, 75)
+    bar(bx, y + 114, 230, "SPIN", V.spin, "%", -1, 101, 0, 100)
+    bar(bx, y + 158, 230, "CORE TEMP", V.temp, " GK", -1, 85, 0, 65)
+    bar(bx, y + 202, 230, "FIELD", V.field, "%", 35, 101, 55, 100)
+    bar(bx, y + 246, 230, "COOLANT TANK", V.tank, "%", 20, 101, 40, 100)
+    bar(bx, y + 290, 230, "MATTER SILO", V.fuel, "%", 10, 101, 25, 100)
+    -- coil row
+    text("tiny", C.dim, x + 18, y + 348, "MAGNET COILS")
+    for i = 1, 6 do
+        local ok = S.coil[i] >= 100
+        local bx2 = x + 18 + (i - 1) * 80
+        rect(ok and C.dark or C.red, bx2, y + 372, 74, 54)
+        text("small", ok and C.green or C.text, bx2 + 37, y + 388, "C" .. i, 1, 1)
+        text("tiny", ok and C.dim or C.text, bx2 + 37, y + 411, ok and "OK" or (S.coil[i] .. "%"), 1, 1)
+    end
+end
+
+local function drawGrid(x, y)
+    text("mid", C.text, x + 18, y + 12, "GRID CONTRACT") text("mid", C.cyan, x + 494, y + 12, "LEVEL " .. S.level, 2)
+    rect(C.line, x + 18, y + 54, 476, 2)
+    local ok = S.onTarget
+    text("tiny", C.dim, x + 18, y + 66, "OUTPUT") text("big", ok and C.green or C.text, x + 18, y + 82, comma(V.power)) text("tiny", C.dim, x + 190, y + 112, "MW")
+    text("tiny", C.dim, x + 262, y + 66, "DEMAND") text("big", C.orange, x + 262, y + 82, comma(S.demand)) text("tiny", C.dim, x + 434, y + 112, "MW")
+    -- history graph
+    local gx, gy, gw, gh = x + 18, y + 146, 476, 128
+    rect(C.panel, gx, gy, gw, gh)
+    local top = 200
+    for _, h in ipairs(history) do top = math.max(top, h[1] * 1.15, h[2] * 1.3) end
+    for i = 1, 3 do rect(C.dark, gx, gy + gh * i / 4, gw, 1) end
+    local step = gw / 60
+    for i, h in ipairs(history) do
+        local px = gx + (i - 1) * step
+        local hh = gh * h[1] / top
+        rect(h[3] and C.green or C.cyan, px, gy + gh - hh, step - 2, hh)
+        rect(C.orange, px, gy + gh - gh * h[2] / top - 1, step, 3)
+    end
+    -- contract progress
+    text("tiny", C.dim, x + 18, y + 284, "HOLD OUTPUT WITHIN 15% OF DEMAND") text("tiny", ok and C.green or C.dim, x + 494, y + 284, math.floor(S.matched) .. "/45 s", 2)
+    rect(C.dark, x + 18, y + 306, 476, 14) rect(C.green, x + 18, y + 306, 476 * math.min(S.matched / 45, 1), 14)
+    rect(C.panel, x + 18, y + 334, 232, 94) rect(C.panel, x + 262, y + 334, 232, 94)
+    text("tiny", C.dim, x + 30, y + 342, "CREDITS") text("big", C.orange, x + 30, y + 364, comma(S.credits))
+    text("tiny", C.dim, x + 274, y + 342, "SCORE") text("mid", C.text, x + 274, y + 360, comma(S.score))
+    text("tiny", C.dim, x + 274, y + 398, "BEST " .. comma(S.best) .. " " .. string.sub(S.bestName, 1, 9))
+end
+
+local LAMPS = {
+    {"COIL", function() for i = 1, 6 do if S.coil[i] < 100 then return true end end end}, {"LEAK", function() return S.leak > 0 end},
+    {"JAM", function() return S.jam > 0 end}, {"WAVE", function() return S.wave end}, {"TEMP", function() return S.temp > 85 end},
+    {"FIELD", function() return S.field < 35 end}, {"MASS", function() return S.mass < 16 or S.mass > 88 end}, {"FUEL", function() return S.fuel < 10 end},
+}
+local function drawRiser(y)
+    local u, on = urgent(), math.floor(timer.curtime() * 3) % 2 == 0
+    if u then rect(on and C.red or C.dark, 0, y, 1024, 72) else rect(C.panel, 0, y, 1024, 72) end
+    text("mid", C.text, 512, y + 36, advice(), 1, 1)
+    local live = S.status == ONLINE or S.status == MELTDOWN
+    for i, l in ipairs(LAMPS) do
+        local lit = live and l[2]()
+        local lx = 14 + (i - 1) * 74
+        rect(lit and C.red or C.dark, lx, y + 84, 68, 64) text("tiny", lit and C.text or C.dim, lx + 34, y + 116, l[1], 1, 1)
+    end
+    for i = 1, 3 do if logLines[i] then text("tiny", i == 1 and C.text or C.dim, 616, y + 82 + (i - 1) * 23, string.sub(logLines[i], 1, 40)) end end
+end
+
+local PX = 1024 / DESK_W
+local hovered
+local UPN = {"COIL+", "COOL+", "TURB+", "AUTO+"}
+local function drawDesk(y)
+    rect(C.bg, 0, y, 1024, 280)
+    rect(C.panel, 8, y + 8, 494, 264) rect(C.panel, 510, y + 8, 212, 264) rect(C.panel, 730, y + 8, 286, 264)
+    for i, c in ipairs(CONTROLS) do
+        local cx, cy = 512 + c.u * PX, y + 140 - c.v * PX
+        local hov = hovered == c
+        if c.kind == "slider" then
+            local v = V.slider[c.n]
+            local h = 28 * PX
+            for k = 0, 10 do rect(k % 5 == 0 and C.dim or C.line, cx - 36, cy + h / 2 - h * k / 10, k % 5 == 0 and 14 or 8, 2) end
+            rect(C.dark, cx + 22, cy - h / 2, 14, h)
+            rect(hov and C.text or C.cyan, cx + 22, cy + h / 2 - h * v / 100, 14, h * v / 100)
+            text("tiny", hov and C.text or C.dim, cx, y + 230, c.name, 1) text("small", C.text, cx, y + 248, math.floor(v + 0.5) .. "%", 1)
+        else
+            local usable = true
+            local label = c.name
+            if c.id == "vent" and S.cdVent > 0 then usable, label = false, S.cdVent .. " s" end
+            if c.id == "pulse" and S.cdPulse > 0 then usable, label = false, S.cdPulse .. " s" end
+            if c.id == "ignite" then usable = S.status == OFF end
+            local r = c.r * PX
+            arc(hov and C.text or (usable and C.cyan or C.line), cx, cy, c.kind == "scram" and r + 8 or r + 1, 4, 0, 360, 15)
+            text(c.kind == "scram" and "small" or "tiny", hov and C.text or C.dim, cx, c.kind == "scram" and y + 218 or cy + 36, label, 1)
+            if c.up then
+                for k = 1, 3 do rect(k <= S.up[c.up] and C.green or C.dark, cx - 24 + (k - 1) * 17, cy + 56, 14, 7) end
+                local cost = 500 * (S.up[c.up] + 1) ^ 2
+                text("tiny", S.up[c.up] >= 3 and C.green or (S.credits >= cost and C.orange or C.line), cx, cy - 52, S.up[c.up] >= 3 and "MAX" or tostring(cost), 1)
+            end
+        end
+    end
+end
+
+local function drawSites(y)
+    for i, s in ipairs(SITES) do
+        local x = (i - 1) * 128
+        local left = i < 7 and 100 - S.coil[i] or i == 7 and S.leak or S.jam
+        local bad = left > 0
+        rect(bad and (math.floor(timer.curtime() * 3) % 2 == 0 and C.red or C.dark) or C.panel, x, y, 128, 136)
+        text("small", C.text, x + 64, y + 14, i < 7 and "COIL " .. i or i == 7 and "VALVE" or "SILO", 1)
+        text("mid", bad and C.text or C.green, x + 64, y + 60, bad and (i < 7 and "FAULT" or i == 7 and "LEAK" or "JAM") or "OK", 1, 1)
+        if bad then
+            text("tiny", C.text, x + 64, y + 84, "HOLD E", 1)
+            rect(C.black, x + 12, y + 110, 104, 14) rect(C.green, x + 12, y + 110, 104 * (100 - left) / 100, 14)
+        else text("tiny", C.dim, x + 64, y + 92, i < 7 and math.floor(V.slider[2]) .. "% LOAD" or i == 7 and math.floor(V.tank) .. "% TANK" or math.floor(V.fuel) .. "% FULL", 1) end
+    end
+end
+
+local function drawUI()
+    render.selectRenderTarget("ui")
+    render.clear(C.bg, true)
+    drawCore(0, 0) drawGrid(512, 0) drawRiser(448) drawDesk(608) drawSites(888)
+end
+
+---------------------------------------------------------------- HUD (only for players linked to the chip's HUD, the owner by default)
+local function drawHUD()
+    local w, h = render.getGameResolution()
+    local now = timer.curtime()
+    if not started then
+        rect(Color(5, 9, 15, 220), w / 2 - 190, h - 130, 380, 62)
+        text("tiny", loadError and C.red or C.text, w / 2, h - 122, loadError and "Load error, see chat" or "SINGULARITY-9  streaming assets  " .. loaded .. "/" .. total, 1)
+        rect(C.dark, w / 2 - 170, h - 92, 340, 10) rect(C.cyan, w / 2 - 170, h - 92, 340 * loaded / total, 10)
+        return
+    end
+    local age = now - shockAt
+    if age > 0 and age < 2.5 then rect(Color(255, 245, 230, 255 * (1 - age / 2.5) ^ 1.5), 0, 0, w, h) end
+    local dist = eyePos():getDistance(corePos)
+    if dist > 900 then return end
+    if S.status == MELTDOWN then
+        rect(Color(255, 20, 0, 28 + 26 * math.sin(now * 6)), 0, 0, w, h)
+        text("huge", C.red, w / 2, h * 0.13, mmss(math.max(0, MELT_TIME - S.clock)), 1, 1)
+    end
+    if hovered then
+        local line = hovered.name
+        if hovered.kind == "slider" then line = line .. "  " .. math.floor(V.slider[hovered.n] + 0.5) .. "%" end
+        rect(Color(5, 9, 15, 215), w / 2 - 210, h / 2 + 40, 420, 60)
+        text("small", C.cyan, w / 2, h / 2 + 46, "[E] " .. line, 1) text("tiny", C.dim, w / 2, h / 2 + 73, hovered.hint, 1)
+    end
+    if now < denyUntil then text("mid", C.red, w / 2, h / 2 + 122, denyText, 1, 1) end
+    if S.status ~= OFF and not hovered and dist > 230 or urgent() then
+        local u = urgent()
+        rect(u and Color(90, 10, 6, 215) or Color(5, 9, 15, 180), w / 2 - 340, h * 0.045, 680, 40)
+        text("small", u and C.text or C.dim, w / 2, h * 0.045 + 20, advice(), 1, 1)
+    end
+end
+
+---------------------------------------------------------------- network
+net.receive("st", function()
+    local old = S.status
+    S.status, S.clock = net.readUInt(3), net.readFloat()
+    for i = 1, 4 do S.slider[i], S.up[i] = net.readUInt(7), net.readUInt(2) end
+    for _, k in ipairs({"mass", "spin", "temp", "field", "tank", "fuel"}) do S[k] = net.readUInt(11) / 8 end
+    for i = 1, 6 do S.coil[i] = net.readUInt(7) end
+    S.leak, S.jam, S.wave = net.readUInt(7), net.readUInt(7), net.readBool()
+    S.power, S.demand, S.credits, S.score = net.readUInt(13), net.readUInt(13), net.readUInt(24), net.readUInt(31)
+    S.level, S.matched, S.onTarget = net.readUInt(8), net.readUInt(6), net.readBool()
+    S.cdVent, S.cdPulse, S.mute = net.readUInt(5), net.readUInt(5), net.readUInt(5)
+    S.best, S.bestName = net.readUInt(31), net.readString()
+    if old ~= S.status and S.status == ONLINE and old == IGNITING then V.mass = S.mass flareAt = timer.curtime() - 1.5 end
+end)
+
+-- what each server event looks and sounds like: voice line, one-shot sound, log text
+local EV = {
+    ignition = {"ignition", "ignite", "Ignition sequence started"}, online = {"online", nil, "Singularity stable"},
+    scram = {"scram", "scram", "Emergency shutdown"}, evaporated = {"evaporated", "scram", "Singularity evaporated: -300 cr"},
+    meltdown = {"meltdown", nil, "CONTAINMENT FAILURE"}, saved = {"saved", "ui_reward", "Meltdown averted: +500 cr"},
+    breach = {"breach", "breach", "CONTAINMENT LOST"}, ready = {"ready", nil, "Systems ready"},
+    coil = {"coil", nil, "Fault in coil %d"}, leak = {"leak", "vent", "Coolant leak"}, jam = {"jam", "ui_deny", "Injector jammed"},
+    flare = {"flare", nil, "Accretion flare in 5 s"}, flarehit = {nil, "pulse", "Flare impact"}, wave = {"wave", "pulse", "Gravitational wave"},
+    temp = {"temp", nil, "Core temperature critical"}, field = {"field", nil, "Field weakening"}, mass_low = {"mass_low", nil, "Mass critically low"},
+    mass_high = {"mass_high", nil, "Mass above safe limit"}, nofuel = {"fuel", nil, "Matter reserves empty"},
+    level = {"level", "ui_reward", "Contract upgraded to level %d"}, repaired = {nil, "repair", "Repair complete: +60 cr"},
+    vent = {nil, "vent", "Heat vented"}, pulse = {nil, "pulse", "Graviton pulse fired"}, bought = {nil, "ui_reward", "Matter delivered"},
+    upgrade = {nil, "ui_reward", "Upgrade installed"}, ate = {nil, "pulse", "Object crossed the event horizon"},
+    record = {nil, "ui_reward", "New high score!"}, mute = {nil, nil, "Alarm silenced for 30 s"},
+}
+net.receive("ev", function()
+    local kind, n = net.readString(), net.readUInt(8)
+    if not started then return end
+    local now = timer.curtime()
+    if kind == "press" then V.press[n] = now shot("ui_click", deskWorld, 0.8) return end
+    local e = EV[kind]
+    if not e then return end
+    if kind == "meltdown" or kind == "breach" then voiceQueue = {} end
+    if e[1] then say(e[1]) end
+    if e[2] then shot(e[2], kind == "repaired" and SITES[n] and SITES[n].wpos or (e[2]:sub(1, 3) == "ui_" and deskWorld or corePos)) end
+    log((string.gsub(e[3], "%%d", tostring(n))))
+    if kind == "pulse" or kind == "ate" then pulseAt = now elseif kind == "flarehit" then flareAt = now elseif kind == "breach" then shockAt = now + 2.1 end
+    if kind == "breach" or kind == "wave" or kind == "flarehit" then
+        timer.simple(kind == "breach" and 2.1 or 0, function()
+            local d = eyePos():getDistance(corePos)
+            if d < 1500 then pcall(render.screenShake, (kind == "breach" and 14 or 4) * (1 - d / 1500), 8, kind == "breach" and 4 or 2) end
+        end)
+    end
+end)
+net.receive("deny", function()
+    denyText, denyUntil = net.readString(), timer.curtime() + 2.5
+    log(denyText) shot("ui_deny", deskWorld)
+end)
+net.receive("hi", function()
+    if anchorPos then return end
+    anchorPos, anchorAng = net.readVector(), Angle(0, net.readFloat(), 0)
+    corePos, deskWorld = toWorld(Vector(0, 0, CORE_Z)), toWorld(Vector(310, 0, 62))
+    for _ = 1, net.readUInt(3) do                   -- the collision shells stay invisible, holograms draw the detail
+        local e = net.readEntity()
+        if isValid(e) then pcall(e.setNoDraw, e, true) end
+    end
+end)
+
+---------------------------------------------------------------- start-up
+local NEEDS = {"http.get", "material.urlcreate", "bass.loadURL"}
+local function allowed()
+    return hasPermission("http.get", REPO) and hasPermission("material.urlcreate", REPO) and hasPermission("mesh") and hasPermission("material.create")
+end
+local begun = false
+local function begin()
+    if begun or not allowed() then return end
+    begun = true
+    loadTextures()
+    loadModel(1)
+end
+setupPermissionRequest(NEEDS, "Streams this reactor's models, textures and sounds from GitHub.", true)
+hook.add("PermissionRequest", "bhr", function() begin() if started and not sounds.core then loadSounds() end end)
+
+timer.create("bhr_hi", 1, 0, function()             -- the chip may reach us before the server half is running
+    if anchorPos then timer.remove("bhr_hi") return end
+    net.start("hi") net.send()
+end)
+
+local lastThink, lastUI, lastHist = timer.curtime(), 0, 0
+hook.add("Think", "bhr", function()
+    local now = timer.curtime()
+    local dt = math.clamp(now - lastThink, 0, 0.1)
+    lastThink = now
+    if not started then
+        while jobs[1] and quotaAverage() < quotaMax() * 0.35 and quotaUsed() < quotaMax() * 0.5 do
+            if jobs[1]() == true then table.remove(jobs, 1) end
+        end
+        if loaded >= total and anchorPos and not jobs[1] then
+            buildMaterials() buildScene() loadSounds()
+            started = true
+            log("Reactor assembled")
+            if player() == owner() then print("[Singularity-9] Ready. Raise COILS and COOLANT, then press IGNITE.") end
+        end
+        return
+    end
+    animate(now, dt)
+    hovered = pick(player():getShootPos(), player():getAimVector())
+    if now - lastHist > 1 then
+        lastHist = now
+        history[#history + 1] = {S.power, S.demand, S.onTarget}
+        if #history > 60 then table.remove(history, 1) end
+    end
+end)
+hook.add("RenderOffscreen", "bhr", function()
+    if not started then return end
+    faceEye()
+    local now = timer.realtime()
+    if now - lastUI > 1 / CFG.UI_FPS and eyePos():getDistanceSqr(corePos) < 1500 * 1500 then
+        lastUI = now
+        drawUI()
+    end
+end)
+hook.add("DrawHUD", "bhr", drawHUD)
+begin()
+end
